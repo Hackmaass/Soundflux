@@ -1,7 +1,7 @@
 //! The one window: every output with its switch, volume and Bluetooth latency.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::mpsc::Sender,
     time::{Duration, Instant},
 };
@@ -11,8 +11,8 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar,
-        button::Button,
+        ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
+        button::{Button, ButtonVariants as _},
         h_flex,
         slider::{Slider, SliderEvent, SliderState},
         switch::Switch,
@@ -26,15 +26,20 @@ use crate::{
     devices::{self, Device, Kind},
     engine::{Failures, Output},
     settings::{DEFAULT_LATENCY_MS, Settings},
+    startup,
     sync::delay_ms,
+    tone::Tone,
 };
 
 const MAX_LATENCY_MS: f32 = 500.;
+const MAX_TONE_DB: f32 = 12.;
 
 struct Sliders {
     volume: Entity<SliderState>,
     latency: Entity<SliderState>,
-    _subscriptions: [Subscription; 2],
+    bass: Entity<SliderState>,
+    treble: Entity<SliderState>,
+    _subscriptions: [Subscription; 4],
 }
 
 pub struct Mixer {
@@ -47,6 +52,10 @@ pub struct Mixer {
     /// The last thing that went wrong outside playback.
     problem: Option<String>,
     volume_changed: Instant,
+    starts_with_windows: bool,
+    settings_open: bool,
+    /// Devices whose enhancements are unfolded.
+    enhancing: HashSet<String>,
 }
 
 impl Mixer {
@@ -60,7 +69,14 @@ impl Mixer {
             sliders: HashMap::new(),
             problem: None,
             volume_changed: Instant::now(),
+            starts_with_windows: startup::enabled(),
+            settings_open: false,
+            enhancing: HashSet::new(),
         }
+    }
+
+    pub fn keeps_playing(&self) -> bool {
+        self.settings.keep_playing
     }
 
     /// Follows devices and volumes as they change in Windows.
@@ -163,11 +179,41 @@ impl Mixer {
             }
             SliderEvent::Release(_) => this.save(),
         });
+        let (bass, on_bass) = self.tone_slider(device, |tone| &mut tone.bass_db, cx);
+        let (treble, on_treble) = self.tone_slider(device, |tone| &mut tone.treble_db, cx);
         Sliders {
             volume,
             latency,
-            _subscriptions: [on_volume, on_latency],
+            bass,
+            treble,
+            _subscriptions: [on_volume, on_latency, on_bass, on_treble],
         }
+    }
+
+    fn tone_slider(
+        &self,
+        device: &Device,
+        part: fn(&mut Tone) -> &mut i32,
+        cx: &mut Context<Self>,
+    ) -> (Entity<SliderState>, Subscription) {
+        let id = device.id.clone();
+        let now = *part(&mut self.settings.tone.get(&id).copied().unwrap_or_default());
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(-MAX_TONE_DB)
+                .max(MAX_TONE_DB)
+                .step(1.)
+                .default_value(now as f32)
+        });
+        let subscription = cx.subscribe(&slider, move |this, _, event, cx| match event {
+            SliderEvent::Change(value) => {
+                *part(this.settings.tone.entry(id.clone()).or_default()) = value.end() as i32;
+                this.play();
+                cx.notify();
+            }
+            SliderEvent::Release(_) => this.save(),
+        });
+        (slider, subscription)
     }
 
     fn main(&self) -> Option<&Device> {
@@ -199,6 +245,7 @@ impl Mixer {
             .map(|d| Output {
                 id: d.id.clone(),
                 delay_ms: delay_ms(main_latency, self.latency(d)),
+                tone: self.settings.tone.get(&d.id).copied().unwrap_or_default(),
             })
             .collect();
         if outputs != self.sent {
@@ -230,6 +277,92 @@ impl Mixer {
     fn make_main(&mut self, id: &str, cx: &mut Context<Self>) {
         self.report("Couldn’t change the main output.", devices::set_main(id));
         cx.notify();
+    }
+
+    fn enhancements(&self, device: &Device, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = v_flex().gap_3();
+        if device.main {
+            return body.child(
+                h_flex()
+                    .pl_7()
+                    .gap_3()
+                    .text_sm()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Windows plays the main output itself, so its enhancements are in Windows."),
+                    )
+                    .child(
+                        Button::new("windows-sound")
+                            .small()
+                            .label("Sound settings…")
+                            .on_click(|_, _, cx| cx.open_url("ms-settings:sound")),
+                    ),
+            );
+        }
+        let sliders = &self.sliders[&device.id];
+        let row = |name, state: &Entity<SliderState>| {
+            let db = state.read(cx).value().end();
+            let value = if db == 0. {
+                "0 dB".into()
+            } else {
+                format!("{db:+} dB")
+            };
+            Self::slider_row(name, device, state, value).into_any_element()
+        };
+        body.child(row("Bass", &sliders.bass))
+            .child(row("Treble", &sliders.treble))
+    }
+
+    fn settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let row = |title: &'static str, detail: &'static str, switch: Switch| {
+            h_flex()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().font_medium().child(title))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(detail),
+                        ),
+                )
+                .child(switch.accessibility_label(title))
+        };
+        v_flex()
+            .px_4()
+            .py_3()
+            .gap_3()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted)
+            .child(row(
+                "Start with Windows",
+                "Starts in the notification area with the same outputs on.",
+                Switch::new("start-with-windows")
+                    .checked(self.starts_with_windows)
+                    .on_change(cx.listener(|this, on, _, cx| {
+                        this.report("Couldn’t change the startup setting.", startup::set(*on));
+                        this.starts_with_windows = startup::enabled();
+                        cx.notify();
+                    })),
+            ))
+            .child(row(
+                "Keep playing when closed",
+                "Closing hides the window in the notification area.",
+                Switch::new("keep-playing")
+                    .checked(self.settings.keep_playing)
+                    .on_change(cx.listener(|this, on, _, cx| {
+                        this.settings.keep_playing = *on;
+                        this.save();
+                        cx.notify();
+                    })),
+            ))
     }
 
     fn summary(&self) -> SharedString {
@@ -323,6 +456,24 @@ impl Mixer {
                             .child(div().truncate().font_medium().child(device.name.clone()))
                             .child(div().truncate().text_sm().text_color(muted).child(label)),
                     )
+                    .when(on, |header| {
+                        let id = device.id.clone();
+                        header.child(
+                            Button::new(SharedString::from(format!("enhance-{id}")))
+                                .ghost()
+                                .small()
+                                .icon(IconName::SlidersHorizontal)
+                                .tooltip("Sound enhancements")
+                                .accessibility_label(format!("Sound enhancements, {}", device.name))
+                                .selected(self.enhancing.contains(&id))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.enhancing.remove(&id) {
+                                        this.enhancing.insert(id.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .when(!device.main, |header| {
                         let id = device.id.clone();
                         header.child(
@@ -341,6 +492,9 @@ impl Mixer {
                         let value = format!("{} ms", self.latency(device));
                         row.child(Self::slider_row("Latency", device, &sliders.latency, value))
                     })
+            })
+            .when(on && self.enhancing.contains(&device.id), |row| {
+                row.child(self.enhancements(device, cx))
             })
             .when(on && late > 0 && failure.is_none(), |row| {
                 let id = device.id.clone();
@@ -382,13 +536,35 @@ impl Render for Mixer {
             .text_color(cx.theme().foreground)
             .child(TitleBar::new().child("Soundflux"))
             .child(
-                div()
+                h_flex()
                     .px_4()
                     .py_3()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(self.summary()),
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.summary()),
+                    )
+                    .child(
+                        Button::new("settings")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Settings)
+                            .tooltip("Settings")
+                            .accessibility_label("Settings")
+                            .selected(self.settings_open)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = !this.settings_open;
+                                cx.notify();
+                            })),
+                    ),
             )
+            .when(self.settings_open, |view| {
+                view.child(self.settings_panel(cx))
+            })
             .when_some(self.problem.clone(), |view, problem| {
                 view.child(
                     div()
@@ -415,7 +591,7 @@ mod tests {
     use std::sync::mpsc;
 
     use gpui_kit::{
-        MouseButton, TestAppContext, WindowOptions,
+        MouseButton, TestAppContext, WindowOptions, point,
         test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
     };
 
@@ -449,6 +625,7 @@ mod tests {
             vec![Output {
                 id: id.into(),
                 delay_ms,
+                tone: Tone::default(),
             }]
         };
 
@@ -490,6 +667,26 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(engine.try_iter().last().unwrap(), out("buds", 0));
             assert!(window.try_find("main-buds").is_some());
+
+            // Enhancements reach the engine for a copied output, and only show when asked for.
+            assert!(window.try_find_by_label("Bass, buds").is_none());
+            window.click("enhance-buds", cx);
+            // The middle is 0 dB, where it already is.
+            let track = window.find_by_label("Bass, buds").bounds();
+            let track = track.origin + point(track.size.width * 0.75, track.size.height / 2.);
+            window.pointer_down(track, MouseButton::Left, cx);
+            window.pointer_up(track, MouseButton::Left, cx);
+            window.press("right", cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            let sent = engine.try_iter().last().unwrap();
+            assert!(sent[0].tone.bass_db > 0 && sent[0].tone.treble_db == 0);
+
+            window.click("settings", cx);
+            window.click("keep-playing", cx);
+            assert!(!mixer.read(cx).keeps_playing());
 
             window.click("switch-buds", cx);
             assert_eq!(engine.try_iter().last().unwrap(), vec![]);

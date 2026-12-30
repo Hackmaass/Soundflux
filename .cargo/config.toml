@@ -1,7 +1,7 @@
 # GPUI needs a bigger main-thread stack than Windows gives by default.
+# crt-static puts the C runtime in the exe, so it needs no extra DLLs.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "link-arg=/STACK:8000000"]
+rustflags = ["-C", "link-arg=/STACK:8000000", "-C", "target-feature=+crt-static"]
 
-# crt-static also links libunwind in, so the exe needs no extra DLLs.
 [target.x86_64-pc-windows-gnullvm]
 rustflags = ["-C", "link-arg=-Wl,--stack,8000000", "-C", "target-feature=+crt-static"]

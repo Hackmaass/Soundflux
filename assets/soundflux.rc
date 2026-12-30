@@ -1,0 +1,18 @@
+1 ICON "soundflux.ico"
+1 VERSIONINFO
+FILEVERSION SF_VERSION
+PRODUCTVERSION SF_VERSION
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Soundflux"
+      VALUE "ProductName", "Soundflux"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

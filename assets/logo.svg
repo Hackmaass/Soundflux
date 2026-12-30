@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <title>Soundflux: one sound wave, an S, ending in two ear cups</title>
+  <rect width="256" height="256" rx="58" fill="#F2502B"/>
+  <path d="M184 84C184 34 72 34 72 86C72 138 184 118 184 170C184 222 72 222 72 172" fill="none" stroke="#FFF6EC" stroke-width="28"/>
+  <rect x="158" y="68" width="52" height="58" rx="21" fill="#241311"/>
+  <rect x="46" y="130" width="52" height="58" rx="21" fill="#241311"/>
+</svg>

@@ -27,6 +27,7 @@ use windows_core::{Result, w};
 use crate::{
     devices,
     sync::{History, Tap},
+    tone::{Filter, Tone},
 };
 
 const MS: i64 = 10_000; // WASAPI counts time in 100 ns units
@@ -41,6 +42,7 @@ const IDLE: Duration = Duration::from_secs(5);
 pub struct Output {
     pub id: String,
     pub delay_ms: u32,
+    pub tone: Tone,
 }
 
 /// Why an output is not playing, by device id.
@@ -91,10 +93,11 @@ struct Live {
     client: IAudioClient,
     render: IAudioRenderClient,
     tap: Tap,
+    filter: Filter,
 }
 
 impl Live {
-    fn open(id: &str, format: &MixFormat, tap: Tap) -> Result<Self> {
+    fn open(id: &str, format: &MixFormat, tap: Tap, filter: Filter) -> Result<Self> {
         unsafe {
             let client: IAudioClient = devices::find(id)?.Activate(CLSCTX_ALL, None)?;
             let convert =
@@ -113,6 +116,7 @@ impl Live {
                 client,
                 render,
                 tap,
+                filter,
             })
         }
     }
@@ -122,6 +126,7 @@ impl Live {
             let queued = self.client.GetCurrentPadding()? as u64;
             let fill = FILL_MS * rate / 1000;
             self.tap.next(history, queued, fill, rate, out);
+            self.filter.process(out);
             if !out.is_empty() {
                 let frames = (out.len() / history.channels) as u32;
                 let data = self.render.GetBuffer(frames)? as *mut f32;
@@ -211,10 +216,12 @@ fn mirror(rx: &Receiver<Vec<Output>>, wanted: &mut Vec<Output>, failures: &Failu
                     let target = (output.delay_ms as u64).max(MIN_DELAY_MS) * rate / 1000;
                     if let Some(l) = live.iter_mut().find(|l| l.id == output.id) {
                         l.tap.set_target(target);
+                        l.filter.set(output.tone);
                         continue;
                     }
                     let tap = Tap::new(target, history.written);
-                    let opened = Live::open(&output.id, &format, tap).and_then(|l| {
+                    let filter = Filter::new(output.tone, rate, channels);
+                    let opened = Live::open(&output.id, &format, tap, filter).and_then(|l| {
                         if playing {
                             l.client.Start()?;
                         }

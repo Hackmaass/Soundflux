@@ -4,7 +4,10 @@ mod devices;
 mod engine;
 mod mixer;
 mod settings;
+mod startup;
 mod sync;
+mod tone;
+mod tray;
 
 use std::borrow::Cow;
 
@@ -16,14 +19,19 @@ use gpui_kit::{
     px, rgb, size,
 };
 use windows::UI::ViewManagement::{UIColorType, UISettings};
-use windows::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
-    System::{Com::CoIncrementMTAUsage, Threading::CreateMutexW},
-    UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow},
-};
-use windows_core::w;
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 
-icon_assets!(DeviceIcons, [Bluetooth, Headphones, Monitor, Speaker]);
+icon_assets!(
+    DeviceIcons,
+    [
+        Bluetooth,
+        Headphones,
+        Monitor,
+        Settings,
+        SlidersHorizontal,
+        Speaker
+    ]
+);
 
 struct AppAssets;
 impl AssetSource for AppAssets {
@@ -35,22 +43,6 @@ impl AssetSource for AppAssets {
     }
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
         Assets.list(path)
-    }
-}
-
-/// A second copy would play everything twice, so show the first one instead.
-fn already_running() -> bool {
-    unsafe {
-        // Never closed: Windows drops it when the app exits.
-        let _held = CreateMutexW(None, false, w!("Soundflux"));
-        if GetLastError() != ERROR_ALREADY_EXISTS {
-            return false;
-        }
-        if let Ok(window) = FindWindowW(None, w!("Soundflux")) {
-            let _ = ShowWindow(window, SW_RESTORE);
-            let _ = SetForegroundWindow(window);
-        }
-        true
     }
 }
 
@@ -74,12 +66,14 @@ fn follow_windows(window: &mut Window, cx: &mut App) {
 }
 
 fn main() {
-    if already_running() {
+    let Some(signal) = tray::only_copy() else {
         return;
-    }
+    };
     // Lets every background thread use the audio devices without its own setup.
     unsafe { CoIncrementMTAUsage() }.expect("Windows audio needs COM");
     let (engine, failures) = engine::start();
+    // Lives until the app quits, and takes the icon with it.
+    let (_icon, requests) = tray::add(signal).expect("add the notification area icon");
 
     gpui_kit::application()
         .with_assets(AppAssets)
@@ -95,20 +89,40 @@ fn main() {
                     size(px(440.), px(520.)),
                     cx,
                 ))),
+                show: !std::env::args().any(|arg| arg == startup::IN_TRAY),
                 window_min_size: Some(size(px(360.), px(320.))),
                 ..TitleBar::window_options()
             };
             let window = gpui_kit::open_window(options, cx, move |window, cx| {
                 follow_windows(window, cx);
                 window.observe_window_appearance(follow_windows).detach();
-                cx.new(|cx| {
+                let mixer = cx.new(|cx| {
                     let mixer = mixer::Mixer::new(settings::Settings::load(), engine, failures);
                     mixer.watch(window, cx);
                     mixer
-                })
+                });
+                let closing = mixer.clone();
+                window.on_window_should_close(cx, move |window, cx| {
+                    let stay = closing.read(cx).keeps_playing();
+                    if stay {
+                        tray::hide(window);
+                    }
+                    !stay
+                });
+                mixer
             });
             // Without a window the app would keep running unseen, so stop instead.
-            cx.spawn(async move |_| window.await.expect("open the window"))
-                .detach();
+            cx.spawn(async move |cx| {
+                let (window, _) = window.await.expect("open the window");
+                while let Ok(request) = requests.recv().await {
+                    match request {
+                        tray::Request::Open => {
+                            let _ = window.update(cx, |_, window, _| tray::open(window));
+                        }
+                        tray::Request::Quit => cx.update(|cx| cx.quit()),
+                    }
+                }
+            })
+            .detach();
         });
 }

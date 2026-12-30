@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the version
+        shell: bash
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" <(tr -d '\r' < Cargo.toml)
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: soundflux
+          path: target/release/soundflux.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [test, release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: soundflux
+      - run: |
+          sha256sum soundflux.exe > soundflux.exe.sha256
+          gh release create "$GITHUB_REF_NAME" soundflux.exe soundflux.exe.sha256 --title "Soundflux $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

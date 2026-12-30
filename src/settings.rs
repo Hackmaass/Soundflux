@@ -8,16 +8,33 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::tone::Tone;
+
 /// Bluetooth music usually arrives 150 to 300 ms late.
 pub const DEFAULT_LATENCY_MS: u32 = 150;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Outputs that are switched on, by device id.
     pub on: BTreeSet<String>,
     /// How late each Bluetooth device plays, by device id.
     pub latency_ms: BTreeMap<String, u32>,
+    /// Sound enhancements, by device id.
+    pub tone: BTreeMap<String, Tone>,
+    /// Whether closing the window leaves Soundflux playing in the notification area.
+    pub keep_playing: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            on: BTreeSet::new(),
+            latency_ms: BTreeMap::new(),
+            tone: BTreeMap::new(),
+            keep_playing: true,
+        }
+    }
 }
 
 fn path() -> PathBuf {
